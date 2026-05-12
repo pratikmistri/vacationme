@@ -1,5 +1,5 @@
 import sharp from "sharp";
-import { GoogleGenAI } from "@google/genai";
+import OpenAI, { toFile } from "openai";
 
 const OUTPUT_W = 1080;
 const OUTPUT_H = 1920;
@@ -75,9 +75,10 @@ async function fetchStreetView(
 }
 
 /**
- * Build the first prompt that anchors the person's identity.
+ * Build the prompt anchoring identity to the selfie reference.
+ * The first reference image is the selfie; the second is the street view.
  */
-function buildFirstPrompt(
+function buildSlidePrompt(
   locationName: string | undefined,
   variant: SlideVariant,
 ): string {
@@ -86,34 +87,13 @@ function buildFirstPrompt(
     : "at this travel destination";
 
   return [
-    `I'm providing a selfie of a person. Study this person's face with extreme precision — their exact facial structure, jawline shape, eye shape and spacing, nose bridge and tip, lip shape, eyebrow thickness, skin tone and texture, hair style, hair color, and clothing.`,
+    `The first reference image is a selfie of a person. Study this person's face with extreme precision — their exact facial structure, jawline shape, eye shape and spacing, nose bridge and tip, lip shape, eyebrow thickness, skin tone and texture, hair style, hair color, and clothing.`,
+    `The second reference image is a street view of the location. Use it as the exact reference for location, architecture, and atmosphere.`,
     `Generate a photorealistic vertical travel reel photo of this EXACT same person ${locationDesc}.`,
     `The person should be ${variant.promptStyle}.`,
-    `Use the provided street view image as reference for the exact location, architecture, and atmosphere.`,
     `CRITICAL: The person's face must be a pixel-perfect match to the selfie. Preserve the exact facial bone structure, eye shape, nose shape, mouth shape, and skin tone. Do NOT idealize, smooth, reshape, or alter any facial features. The person must be immediately recognizable as the same individual from the selfie.`,
     `The image should look like an authentic travel photo taken on a smartphone — natural lighting, slight depth of field, no studio look.`,
     `The person should be in the foreground, roughly waist-up or full-body, with the location clearly visible behind them.`,
-    `Do NOT add any text, watermarks, or overlays to the image.`,
-  ].join(" ");
-}
-
-/**
- * Build follow-up prompts that reference the same person from the chat history.
- */
-function buildFollowUpPrompt(
-  locationName: string | undefined,
-  variant: SlideVariant,
-): string {
-  const locationDesc = locationName
-    ? `at ${locationName}`
-    : "at this travel destination";
-
-  return [
-    `Now generate another photo of the EXACT same person from my selfie, ${locationDesc}.`,
-    `The person should be ${variant.promptStyle}.`,
-    `Use this new street view image as the location reference.`,
-    `CRITICAL: The person's face must remain identical — same facial bone structure, eye shape, nose shape, mouth shape, jawline, skin tone, hair, and clothing as the selfie and previous photos. Do NOT alter, idealize, or reshape any features. They must be immediately recognizable as the same individual.`,
-    `The image should look like an authentic travel photo taken on a smartphone.`,
     `Do NOT add any text, watermarks, or overlays to the image.`,
   ].join(" ");
 }
@@ -179,21 +159,10 @@ async function generateSlideFallback(
 }
 
 /**
- * Extract base64 image data from a generateContent response.
- */
-function extractImageData(
-  response: { candidates?: { content?: { parts?: { inlineData?: { data?: string } }[] } }[] },
-): string | null {
-  const data = response.candidates?.[0]?.content?.parts?.find(
-    (p) => p.inlineData?.data,
-  )?.inlineData?.data;
-  return data ?? null;
-}
-
-/**
  * Generate vacation reel slides using AI image generation.
- * Uses a single chat session so the model maintains face consistency
- * across all slides. Falls back to Sharp compositing if AI is unavailable.
+ * Passes the selfie as a reference image on every call so gpt-image-2
+ * locks face identity across all slides. Falls back to Sharp compositing
+ * if AI is unavailable.
  */
 export async function generateSlides(
   lat: number,
@@ -203,7 +172,7 @@ export async function generateSlides(
   locationName?: string,
 ): Promise<{ id: string; imageUrl: string; caption: string }[]> {
   const selfieBase64 = selfieDataUrl.replace(/^data:image\/\w+;base64,/, "");
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = process.env.OPENAI_API_KEY;
 
   // Pre-fetch all street view images in parallel
   const streetViewBuffers = await Promise.all(
@@ -212,41 +181,28 @@ export async function generateSlides(
     ),
   );
 
-  // Try AI generation with a single chat session for face consistency
   if (apiKey) {
     try {
-      const client = new GoogleGenAI({ apiKey });
-      const chat = client.chats.create({
-        model: "gemini-3-pro-image-preview",
-        config: {
-          responseModalities: ["IMAGE"],
-        },
-      });
+      const client = new OpenAI({ apiKey });
+      const selfieBuf = Buffer.from(selfieBase64, "base64");
 
-      const results: (string | null)[] = [];
+      const results = await Promise.all(
+        SLIDE_VARIANTS.map(async (variant, i) => {
+          const response = await client.images.edit({
+            model: "gpt-image-2",
+            prompt: buildSlidePrompt(locationName, variant),
+            image: [
+              await toFile(selfieBuf, "selfie.jpg", { type: "image/jpeg" }),
+              await toFile(streetViewBuffers[i], "streetview.jpg", {
+                type: "image/jpeg",
+              }),
+            ],
+            size: "1024x1536",
+          });
+          return response.data?.[0]?.b64_json ?? null;
+        }),
+      );
 
-      // Generate slides sequentially within one chat to preserve identity
-      for (let i = 0; i < SLIDE_VARIANTS.length; i++) {
-        const variant = SLIDE_VARIANTS[i];
-        const streetViewBase64 = streetViewBuffers[i].toString("base64");
-
-        const isFirst = i === 0;
-        const prompt = isFirst
-          ? buildFirstPrompt(locationName, variant)
-          : buildFollowUpPrompt(locationName, variant);
-
-        // Always include the selfie so the model has the face reference for every slide
-        const messageParts: ({ text: string } | { inlineData: { mimeType: string; data: string } })[] = [
-          { text: prompt },
-          { inlineData: { mimeType: "image/jpeg", data: selfieBase64 } },
-          { inlineData: { mimeType: "image/jpeg", data: streetViewBase64 } },
-        ];
-
-        const response = await chat.sendMessage({ message: messageParts });
-        results.push(extractImageData(response));
-      }
-
-      // Build slides from AI results, falling back per-slide if needed
       const slides = await Promise.all(
         results.map(async (aiResult, i) => {
           const variant = SLIDE_VARIANTS[i];
@@ -276,7 +232,7 @@ export async function generateSlides(
 
       return slides;
     } catch (err) {
-      console.error("AI chat session failed, falling back to Sharp:", err);
+      console.error("OpenAI image generation failed, falling back to Sharp:", err);
     }
   }
 
